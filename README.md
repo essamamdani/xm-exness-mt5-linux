@@ -116,6 +116,20 @@ curl "http://localhost:8000/api/accounts/1/bars/GOLD/1m?count=100" \
   -H "Authorization: Bearer $API_TOKEN"
 ```
 
+### Get broker-native tick or rate history
+
+Both timestamps must include a timezone. Tick requests are initially capped at
+60 seconds and rate requests at 24 hours so history export cannot monopolize the
+MT5 event loop.
+
+```bash
+curl "http://localhost:8000/api/accounts/1/ticks/GOLD?from=2026-08-21T10:00:00Z&to=2026-08-21T10:00:30Z" \
+  -H "Authorization: Bearer $API_TOKEN"
+
+curl "http://localhost:8000/api/accounts/1/rates/GOLD/1m?from=2026-08-21T10:00:00Z&to=2026-08-21T11:00:00Z" \
+  -H "Authorization: Bearer $API_TOKEN"
+```
+
 ### Account data, positions, orders, history
 
 ```bash

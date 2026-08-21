@@ -15,6 +15,14 @@ _display_lock = threading.Lock()
 _display_counter = [10]
 
 
+class DataRequestBusy(RuntimeError):
+    pass
+
+
+class DataRequestTimeout(RuntimeError):
+    pass
+
+
 def _next_display():
     with _display_lock:
         while True:
@@ -28,6 +36,7 @@ class AccountManager:
     def __init__(self):
         config.ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
         config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self._cleanup_stale_data_files()
         self._running: dict[int, dict] = {}
         self._lock = threading.Lock()
         self._init_db()
@@ -364,6 +373,21 @@ class AccountManager:
             c.execute("UPDATE accounts SET status=? WHERE id=?", (status, acc_id))
 
     # ----------------------------------------------------------- Data I/O
+    _DATA_REQUEST_FILE = "data_request.txt"
+    _DATA_LOCK_FILE = "data_request.lock"
+
+    def _cleanup_stale_data_files(self):
+        for account_dir in config.ACCOUNTS_DIR.glob("*/files"):
+            for pattern in (
+                "data_request.txt",
+                "data_request.lock",
+                "data_request.*.tmp",
+                "data_result_*.json",
+                "data_result_*.tmp",
+            ):
+                for path in account_dir.glob(pattern):
+                    path.unlink(missing_ok=True)
+
     def _read_json_file(self, path: Path) -> Any:
         if not path.exists():
             return None
@@ -378,6 +402,8 @@ class AccountManager:
         if not files_dir.is_dir():
             return result
         for fname in files_dir.glob("*.json"):
+            if fname.name.startswith("data_result_"):
+                continue
             data = self._read_json_file(fname)
             if data is not None:
                 result[fname.stem] = data
@@ -396,6 +422,64 @@ class AccountManager:
             if data is not None:
                 result[fname.stem] = data
         return result
+
+    @staticmethod
+    def _atomic_write_text(path: Path, text: str, request_id: str):
+        tmp_path = path.with_name(f"data_request.{request_id}.tmp")
+        fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                stream.write(text)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def _acquire_data_lock(self, files_dir: Path, request_id: str) -> Path:
+        lock_path = files_dir / self._DATA_LOCK_FILE
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise DataRequestBusy("data request busy") from exc
+        with os.fdopen(fd, "w") as stream:
+            stream.write(request_id)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return lock_path
+
+    def request_market_data(self, acc_id: int, payload: dict, timeout: float | None = None) -> dict:
+        """Send one bounded read-only request to the MT5 EA."""
+        files_dir = self._files_dir(acc_id)
+        files_dir.mkdir(parents=True, exist_ok=True)
+        request_id = uuid.uuid4().hex[:16]
+        lock_path = self._acquire_data_lock(files_dir, request_id)
+        request_path = files_dir / self._DATA_REQUEST_FILE
+        result_path = files_dir / f"data_result_{request_id}.json"
+        published = False
+        try:
+            if request_path.exists():
+                raise DataRequestBusy("data request busy")
+
+            request = {"request_id": request_id, **payload}
+            keys = ("request_id", "kind", "symbol", "from", "to", "timeframe")
+            text = "\n".join(f"{key}={request.get(key, '')}" for key in keys)
+            self._atomic_write_text(request_path, text, request_id)
+            published = True
+
+            deadline = time.monotonic() + (timeout or config.DATA_REQUEST_TIMEOUT_S)
+            while time.monotonic() < deadline:
+                if result_path.exists():
+                    result = self._read_json_file(result_path)
+                    if result is not None:
+                        result_path.unlink(missing_ok=True)
+                        return result
+                time.sleep(0.05)
+            raise DataRequestTimeout("timeout waiting for MT5 data response")
+        finally:
+            if published:
+                request_path.unlink(missing_ok=True)
+            lock_path.unlink(missing_ok=True)
 
     # ----------------------------------------------------------- Trade commands
     _COMMAND_FILE = "command.txt"
