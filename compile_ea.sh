@@ -27,8 +27,17 @@ done
 xset q >/dev/null 2>&1 || { echo "Xvfb not ready" >&2; exit 1; }
 
 source_windows=$(winepath -w "$source_file")
-wine "$metaeditor" "/compile:$source_windows" /log >/tmp/metaeditor_compile.log 2>&1 || true
-wineserver -w || true
+set +e
+timeout --signal=TERM --kill-after=10 120 \
+    wine "$metaeditor" "/compile:$source_windows" /log \
+    >/tmp/metaeditor_compile.log 2>&1
+compile_status=$?
+set -e
+timeout 10 wineserver -k >/dev/null 2>&1 || true
+if [ "$compile_status" -eq 124 ] || [ "$compile_status" -eq 137 ]; then
+    echo "MetaEditor compilation timed out" >&2
+    exit 1
+fi
 
 python3 - "$log_file" <<'PY'
 import re
