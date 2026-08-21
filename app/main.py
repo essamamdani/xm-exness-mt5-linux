@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -6,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import config, market_data
-from .account_manager import AccountManager
+from .account_manager import AccountManager, DataRequestBusy, DataRequestTimeout
 from .auth import require_token
 
 manager = AccountManager()
@@ -101,6 +102,50 @@ def _symbol_data(data: dict, symbol: str):
         if key.lower() == wanted:
             return value
     return None
+
+
+_DATA_TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1mo"}
+
+
+def _validated_symbol(symbol: str) -> str:
+    symbol = symbol.strip()
+    if not symbol or len(symbol) > 64 or any(char in symbol for char in "\r\n="):
+        raise HTTPException(status_code=422, detail="invalid symbol")
+    return symbol
+
+
+def _epoch_range(from_value: datetime, to_value: datetime, max_window_s: int, milliseconds: bool):
+    if from_value.tzinfo is None or to_value.tzinfo is None:
+        raise HTTPException(status_code=422, detail="from and to must include a timezone")
+    from_utc = from_value.astimezone(timezone.utc)
+    to_utc = to_value.astimezone(timezone.utc)
+    window_s = (to_utc - from_utc).total_seconds()
+    if window_s < 0:
+        raise HTTPException(status_code=422, detail="from must be before or equal to to")
+    if window_s > max_window_s:
+        raise HTTPException(status_code=422, detail=f"window exceeds {max_window_s} seconds")
+    scale = 1000 if milliseconds else 1
+    return int(from_utc.timestamp() * scale), int(to_utc.timestamp() * scale)
+
+
+def _market_data_request(acc_id: int, payload: dict):
+    if not manager.get_account(acc_id):
+        raise HTTPException(status_code=404, detail="Account not found")
+    try:
+        result = manager.request_market_data(acc_id, payload)
+    except DataRequestBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except DataRequestTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": result.get("message", "MT5 data request failed"),
+                "error_code": result.get("error_code", 0),
+            },
+        )
+    return result
 
 
 # ----------------------------------------------------------------- Routes
@@ -256,6 +301,58 @@ def account_bars_symbol_timeframe(
     if not acc:
         raise HTTPException(status_code=404, detail="Account not found")
     return _get_bars(acc_id, symbol.strip(), timeframe, count)
+
+
+@app.get("/api/accounts/{acc_id}/ticks/{symbol}", tags=["Data"], dependencies=[Depends(require_token)])
+def account_ticks_range(
+    acc_id: int,
+    symbol: str,
+    from_: datetime = Query(..., alias="from"),
+    to_: datetime = Query(..., alias="to"),
+):
+    from_msc, to_msc = _epoch_range(
+        from_, to_, config.TICK_REQUEST_MAX_WINDOW_S, milliseconds=True
+    )
+    return _market_data_request(
+        acc_id,
+        {
+            "kind": "ticks",
+            "symbol": _validated_symbol(symbol),
+            "from": from_msc,
+            "to": to_msc,
+            "timeframe": "",
+        },
+    )
+
+
+@app.get(
+    "/api/accounts/{acc_id}/rates/{symbol}/{timeframe}",
+    tags=["Data"],
+    dependencies=[Depends(require_token)],
+)
+def account_rates_range(
+    acc_id: int,
+    symbol: str,
+    timeframe: str,
+    from_: datetime = Query(..., alias="from"),
+    to_: datetime = Query(..., alias="to"),
+):
+    timeframe = timeframe.lower()
+    if timeframe not in _DATA_TIMEFRAMES:
+        raise HTTPException(status_code=422, detail="unsupported timeframe")
+    from_time, to_time = _epoch_range(
+        from_, to_, config.RATE_REQUEST_MAX_WINDOW_S, milliseconds=False
+    )
+    return _market_data_request(
+        acc_id,
+        {
+            "kind": "rates",
+            "symbol": _validated_symbol(symbol),
+            "from": from_time,
+            "to": to_time,
+            "timeframe": timeframe,
+        },
+    )
 
 
 @app.get("/api/accounts/{acc_id}/positions", tags=["Trading"], dependencies=[Depends(require_token)])

@@ -44,7 +44,13 @@ RUN pip3 install --break-system-packages --ignore-installed -r requirements.txt
 
 # Application code
 COPY app/ ./app/
-COPY mql5/ ./mql5/
+COPY --chown=headless:headless mql5/ ./mql5/
+COPY --chown=headless:headless compile_ea.sh ./compile_ea.sh
+
+# Compile the EA from the checked-in source. Never ship a stale .ex5.
+USER headless
+RUN chmod +x ./compile_ea.sh && ./compile_ea.sh
+USER root
 
 # Copy the pre-compiled AccountBridge EA into the primary generic terminal
 # so every cloned account gets it immediately (no compile-at-startup race).

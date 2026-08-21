@@ -4,8 +4,11 @@
 //|  Also reads *.cmd command files sent by the API to trade.       |
 //|  Attach to any chart; it runs automatically.                    |
 //+------------------------------------------------------------------+
-#property version "1.3"
+#property version "1.4"
 #property strict
+
+#define MAX_TICK_WINDOW_MSC 60000
+#define MAX_RATE_WINDOW_SEC 86400
 
 input int    UpdateSec   = 1;            // Update every N seconds
 input int    HistoryDays = 7;            // How many days of closed history to export
@@ -23,7 +26,7 @@ void OnDeinit(const int reason)
    EventKillTimer();
 }
 
-void OnTimer() { WriteAll(); ProcessCommands(); }
+void OnTimer() { WriteAll(); ProcessCommands(); ProcessDataRequests(); }
 void OnTick()  { WriteAll(); }
 
 void WriteAll()
@@ -126,6 +129,219 @@ ENUM_TIMEFRAMES TimeframeFromString(string tf)
    if(tf == "1w")  return PERIOD_W1;
    if(tf == "1mo") return PERIOD_MN1;
    return PERIOD_CURRENT;
+}
+
+bool IsDataTimeframe(string tf)
+{
+   return tf == "1m" || tf == "5m" || tf == "15m" || tf == "30m" ||
+          tf == "1h" || tf == "4h" || tf == "1d" || tf == "1w" || tf == "1mo";
+}
+
+bool IsSafeRequestId(string request_id)
+{
+   return request_id != "" && StringLen(request_id) <= 64 &&
+          StringFind(request_id, "/") < 0 && StringFind(request_id, "\\") < 0 &&
+          StringFind(request_id, "..") < 0;
+}
+
+bool WriteAtomicDataResult(string request_id, string json)
+{
+   string tmp_name = "data_result_" + request_id + ".tmp";
+   string final_name = "data_result_" + request_id + ".json";
+   FileDelete(tmp_name, FILE_COMMON);
+
+   int h = FileOpen(tmp_name, FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON);
+   if(h == INVALID_HANDLE)
+   {
+      Print("AccountBridge: failed to open data result temp file, err=", GetLastError());
+      return false;
+   }
+   FileWriteString(h, json);
+   FileFlush(h);
+   FileClose(h);
+
+   ResetLastError();
+   if(!FileMove(tmp_name, FILE_COMMON, final_name, FILE_COMMON|FILE_REWRITE))
+   {
+      Print("AccountBridge: failed to publish data result, err=", GetLastError());
+      FileDelete(tmp_name, FILE_COMMON);
+      return false;
+   }
+   return true;
+}
+
+void WriteDataError(string request_id, string kind, string symbol,
+                    int error_code, string message, ulong started_ms)
+{
+   if(!IsSafeRequestId(request_id))
+      return;
+   ulong processing_ms = GetTickCount64() - started_ms;
+   string j = "{\n";
+   j += "  \"ok\": false,\n";
+   j += "  \"source\": \"mt5\",\n";
+   j += "  \"request_id\": \"" + JsonString(request_id) + "\",\n";
+   j += "  \"kind\": \"" + JsonString(kind) + "\",\n";
+   j += "  \"symbol\": \"" + JsonString(symbol) + "\",\n";
+   j += "  \"error_code\": " + IntegerToString(error_code) + ",\n";
+   j += "  \"message\": \"" + JsonString(message) + "\",\n";
+   j += "  \"processing_ms\": " + IntegerToString((long)processing_ms) + "\n";
+   j += "}\n";
+   WriteAtomicDataResult(request_id, j);
+}
+
+void WriteTicksData(string request_id, string symbol, long from_msc, long to_msc,
+                    MqlTick &ticks[], int copied, ulong started_ms)
+{
+   int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   string rows = "";
+   for(int i = 0; i < copied; i++)
+   {
+      if(i > 0) rows += ",\n";
+      rows += "    {\"time_msc\": " + IntegerToString((long)ticks[i].time_msc);
+      rows += ", \"bid\": " + DoubleToString(ticks[i].bid, digits);
+      rows += ", \"ask\": " + DoubleToString(ticks[i].ask, digits);
+      rows += ", \"last\": " + DoubleToString(ticks[i].last, digits);
+      rows += ", \"volume\": " + IntegerToString((long)ticks[i].volume);
+      rows += ", \"volume_real\": " + DoubleToString(ticks[i].volume_real, 8);
+      rows += ", \"flags\": " + IntegerToString((long)ticks[i].flags) + "}";
+   }
+   ulong processing_ms = GetTickCount64() - started_ms;
+   string j = "{\n";
+   j += "  \"ok\": true,\n";
+   j += "  \"source\": \"mt5\",\n";
+   j += "  \"timezone\": \"UTC\",\n";
+   j += "  \"request_id\": \"" + JsonString(request_id) + "\",\n";
+   j += "  \"kind\": \"ticks\",\n";
+   j += "  \"symbol\": \"" + JsonString(symbol) + "\",\n";
+   j += "  \"from_msc\": " + IntegerToString(from_msc) + ",\n";
+   j += "  \"to_msc\": " + IntegerToString(to_msc) + ",\n";
+   j += "  \"count\": " + IntegerToString(copied) + ",\n";
+   j += "  \"processing_ms\": " + IntegerToString((long)processing_ms) + ",\n";
+   j += "  \"ticks\": [\n" + rows + "\n  ]\n";
+   j += "}\n";
+   WriteAtomicDataResult(request_id, j);
+}
+
+void WriteRatesData(string request_id, string symbol, string timeframe,
+                    long from_time, long to_time, MqlRates &rates[],
+                    int copied, ulong started_ms)
+{
+   int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   string rows = "";
+   for(int i = 0; i < copied; i++)
+   {
+      if(i > 0) rows += ",\n";
+      rows += "    {\"time\": " + IntegerToString((long)rates[i].time);
+      rows += ", \"open\": " + DoubleToString(rates[i].open, digits);
+      rows += ", \"high\": " + DoubleToString(rates[i].high, digits);
+      rows += ", \"low\": " + DoubleToString(rates[i].low, digits);
+      rows += ", \"close\": " + DoubleToString(rates[i].close, digits);
+      rows += ", \"tick_volume\": " + IntegerToString((long)rates[i].tick_volume);
+      rows += ", \"spread\": " + IntegerToString((long)rates[i].spread);
+      rows += ", \"real_volume\": " + IntegerToString((long)rates[i].real_volume) + "}";
+   }
+   ulong processing_ms = GetTickCount64() - started_ms;
+   string j = "{\n";
+   j += "  \"ok\": true,\n";
+   j += "  \"source\": \"mt5\",\n";
+   j += "  \"timezone\": \"UTC\",\n";
+   j += "  \"request_id\": \"" + JsonString(request_id) + "\",\n";
+   j += "  \"kind\": \"rates\",\n";
+   j += "  \"symbol\": \"" + JsonString(symbol) + "\",\n";
+   j += "  \"timeframe\": \"" + timeframe + "\",\n";
+   j += "  \"from\": " + IntegerToString(from_time) + ",\n";
+   j += "  \"to\": " + IntegerToString(to_time) + ",\n";
+   j += "  \"count\": " + IntegerToString(copied) + ",\n";
+   j += "  \"processing_ms\": " + IntegerToString((long)processing_ms) + ",\n";
+   j += "  \"rates\": [\n" + rows + "\n  ]\n";
+   j += "}\n";
+   WriteAtomicDataResult(request_id, j);
+}
+
+void ProcessDataRequests()
+{
+   string fname = "data_request.txt";
+   int h = FileOpen(fname, FILE_READ|FILE_TXT|FILE_ANSI|FILE_COMMON);
+   if(h == INVALID_HANDLE)
+      return;
+
+   string request_id = "";
+   string kind = "";
+   string symbol = "";
+   string timeframe = "";
+   long from_value = 0;
+   long to_value = 0;
+   while(!FileIsEnding(h))
+   {
+      string line = FileReadString(h);
+      int pos = StringFind(line, "=");
+      if(pos < 0)
+         continue;
+      string key = StringSubstr(line, 0, pos);
+      string val = StringSubstr(line, pos + 1);
+      if(key == "request_id") request_id = val;
+      else if(key == "kind") kind = val;
+      else if(key == "symbol") symbol = val;
+      else if(key == "from") from_value = StringToInteger(val);
+      else if(key == "to") to_value = StringToInteger(val);
+      else if(key == "timeframe") timeframe = val;
+   }
+   FileClose(h);
+   FileDelete(fname, FILE_COMMON);
+
+   ulong started_ms = GetTickCount64();
+   if(!IsSafeRequestId(request_id))
+   {
+      Print("AccountBridge: rejected unsafe data request id");
+      return;
+   }
+   if(symbol == "" || from_value < 0 || to_value < from_value)
+   {
+      WriteDataError(request_id, kind, symbol, 0, "invalid data request", started_ms);
+      return;
+   }
+
+   SymbolSelect(symbol, true);
+   if(kind == "ticks")
+   {
+      if(to_value - from_value > MAX_TICK_WINDOW_MSC)
+      {
+         WriteDataError(request_id, kind, symbol, 0, "tick window too large", started_ms);
+         return;
+      }
+      MqlTick ticks[];
+      ResetLastError();
+      int copied = CopyTicksRange(symbol, ticks, COPY_TICKS_ALL,
+                                  (ulong)from_value, (ulong)to_value);
+      int error_code = GetLastError();
+      if(copied < 0)
+         WriteDataError(request_id, kind, symbol, error_code, "CopyTicksRange failed", started_ms);
+      else
+         WriteTicksData(request_id, symbol, from_value, to_value, ticks, copied, started_ms);
+      return;
+   }
+
+   if(kind == "rates" && IsDataTimeframe(timeframe))
+   {
+      if(to_value - from_value > MAX_RATE_WINDOW_SEC)
+      {
+         WriteDataError(request_id, kind, symbol, 0, "rate window too large", started_ms);
+         return;
+      }
+      MqlRates rates[];
+      ENUM_TIMEFRAMES tf = TimeframeFromString(timeframe);
+      ResetLastError();
+      int copied = CopyRates(symbol, tf, (datetime)from_value, (datetime)to_value, rates);
+      int error_code = GetLastError();
+      if(copied < 0)
+         WriteDataError(request_id, kind, symbol, error_code, "CopyRates failed", started_ms);
+      else
+         WriteRatesData(request_id, symbol, timeframe, from_value, to_value,
+                        rates, copied, started_ms);
+      return;
+   }
+
+   WriteDataError(request_id, kind, symbol, 0, "unsupported data request", started_ms);
 }
 
 void WriteBars(string symbol)
