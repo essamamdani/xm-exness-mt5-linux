@@ -32,6 +32,16 @@ class Mql5ContractTests(unittest.TestCase):
             SOURCE,
         )
 
+    def test_closed_deals_carry_the_brokers_own_close_reason(self):
+        """A close with no reason cannot be audited: a hand-closed winner then looks
+        exactly like one the strategy's own target took."""
+        self.assertIn("HistoryDealGetInteger(ticket, DEAL_REASON)", SOURCE)
+        self.assertIn('\\"reason\\":', SOURCE)
+        for reason in ("DEAL_REASON_CLIENT", "DEAL_REASON_MOBILE", "DEAL_REASON_WEB",
+                       "DEAL_REASON_EXPERT", "DEAL_REASON_SL", "DEAL_REASON_TP",
+                       "DEAL_REASON_SO"):
+            self.assertIn(reason, SOURCE, reason)
+
     def test_ea_enforces_initial_probe_caps(self):
         self.assertIn("#define MAX_TICK_WINDOW_MSC 60000", SOURCE)
         self.assertIn("#define MAX_RATE_WINDOW_SEC 86400", SOURCE)

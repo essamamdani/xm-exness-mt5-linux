@@ -512,6 +512,7 @@ void WriteHistory()
       string comment = HistoryDealGetString(ticket, DEAL_COMMENT);
       datetime close_time = (datetime)HistoryDealGetInteger(ticket, DEAL_TIME);
       long entry = HistoryDealGetInteger(ticket, DEAL_ENTRY);
+      long reason = HistoryDealGetInteger(ticket, DEAL_REASON);
 
       if(i > 0) j += ",\n";
       j += "  {\n";
@@ -528,6 +529,7 @@ void WriteHistory()
       j += "    \"magic\":       " + IntegerToString(magic)       + ",\n";
       j += "    \"comment\":     \"" + JsonString(comment)         + "\",\n";
       j += "    \"entry\":       \"" + EntryString(entry)         + "\",\n";
+      j += "    \"reason\":      \"" + DealReasonString(reason)    + "\",\n";
       j += "    \"close_time\":  \"" + TimeToString(close_time, TIME_DATE|TIME_SECONDS) + "\"\n";
       j += "  }";
    }
@@ -538,6 +540,28 @@ void WriteHistory()
 }
 
 //--- Helpers ------------------------------------------------------
+// Who actually closed the position. Without this the consumer sees only that a
+// position is gone and has to guess between a stop, a target, its own API call and
+// somebody clicking Close in the terminal — which makes a trading record
+// unauditable: a hand-closed winner is indistinguishable from one the strategy took.
+string DealReasonString(long reason)
+{
+   switch((int)reason)
+   {
+      case DEAL_REASON_CLIENT:   return "CLIENT";    // desktop terminal, by hand
+      case DEAL_REASON_MOBILE:   return "MOBILE";    // phone app, by hand
+      case DEAL_REASON_WEB:      return "WEB";       // web terminal, by hand
+      case DEAL_REASON_EXPERT:   return "EXPERT";    // an EA or the REST API
+      case DEAL_REASON_SL:       return "SL";
+      case DEAL_REASON_TP:       return "TP";
+      case DEAL_REASON_SO:       return "STOP_OUT";  // margin call
+      case DEAL_REASON_ROLLOVER: return "ROLLOVER";
+      case DEAL_REASON_VMARGIN:  return "VARIATION_MARGIN";
+      case DEAL_REASON_SPLIT:    return "SPLIT";
+   }
+   return "UNKNOWN";
+}
+
 string OrderTypeString(long type)
 {
    switch((int)type)
