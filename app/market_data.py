@@ -37,10 +37,14 @@ def _normalize_symbol(symbol: str) -> str:
     """Try to map common CFD/forex symbols to yfinance tickers."""
     sym = symbol.upper().strip()
     mapping = {
-        "XAUUSD": "GC=F",
-        "GOLD": "GC=F",
-        "XAGUSD": "SI=F",
-        "SILVER": "SI=F",
+        # Spot metals map to SPOT tickers. GC=F/SI=F are FUTURES: they carry a basis
+        # over spot, so serving them for XAUUSD hands the caller a different
+        # instrument at a different price than the broker quotes. GC=F also stopped
+        # resolving in 2026 ("possibly delisted"), which is how this was noticed.
+        "XAUUSD": "XAUUSD=X",
+        "GOLD": "XAUUSD=X",
+        "XAGUSD": "XAGUSD=X",
+        "SILVER": "XAGUSD=X",
         "USOIL": "CL=F",
         "OIL": "CL=F",
         "BRENT": "BZ=F",
@@ -53,6 +57,36 @@ def _normalize_symbol(symbol: str) -> str:
     if len(sym) == 6 and sym[:3].isalpha() and sym[3:].isalpha():
         return sym + "=X"
     return sym
+
+
+def bar_timestamp(bar: dict[str, Any]) -> str | None:
+    """The bar's own timestamp, whichever key the producing source used."""
+    for key in ("Date", "time", "Time"):
+        value = bar.get(key)
+        if value:
+            return str(value)
+    return None
+
+
+def bar_age_seconds(bar: dict[str, Any]) -> int | None:
+    """Seconds between a bar's timestamp and now, or None when unparseable.
+
+    Terminal stamps are broker server time. A broker on a non-UTC offset shifts this
+    by a constant, which is survivable: the number is meant to separate "hours old"
+    from "seconds old", and no plausible offset turns a five-hour stall into a fresh
+    bar."""
+    stamp = bar_timestamp(bar)
+    if not stamp:
+        return None
+    text = stamp.strip().replace("T", " ")[:19]
+    for fmt in ("%Y.%m.%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y.%m.%d %H:%M", "%Y-%m-%d %H:%M"):
+        try:
+            parsed = dt.datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        return int((now - parsed).total_seconds())
+    return None
 
 
 def get_yfinance_bars(symbol: str, timeframe: str, count: int = DEFAULT_COUNT) -> dict[str, Any]:

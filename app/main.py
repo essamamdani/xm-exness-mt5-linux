@@ -265,11 +265,17 @@ def _get_bars(acc_id: int, symbol: str, timeframe: str, count: int):
     mt5_bars = data.get(mt5_key)
     if mt5_bars and isinstance(mt5_bars, dict) and mt5_bars.get("bars"):
         bars = mt5_bars["bars"][-count:]
+        # A terminal whose history stalls keeps answering with its LAST bars, so a
+        # stale feed is indistinguishable from a live one at the HTTP layer: 200 OK,
+        # plausible candles, hours old. Report the newest bar's age so a caller can
+        # tell "quiet market" from "dead feed" without guessing.
         return {
             "source": "mt5",
             "symbol": mt5_bars.get("symbol", symbol),
             "timeframe": timeframe,
             "count": len(bars),
+            "last_bar_at": market_data.bar_timestamp(bars[-1]) if bars else None,
+            "age_s": market_data.bar_age_seconds(bars[-1]) if bars else None,
             "bars": bars,
         }
     # Fall back to yfinance if MT5 has no bars for this timeframe.
